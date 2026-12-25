@@ -16,10 +16,11 @@ import os
 import sys
 import subprocess
 import statistics
+import tempfile
 from pathlib import Path
 
 # Persistent config for the "home"/"work" lead-time presets.
-CONFIG_PATH = os.path.expanduser("~/.auto_enter_config.json")
+CONFIG_PATH = Path(__file__).resolve().with_name("config.local.json")
 DEFAULT_LEAD_MS = 80
 DEFAULT_CONFIG = {"home": 100, "work": 100}
 # Minimum seconds to leave for preparation when auto-targeting the next minute.
@@ -27,22 +28,34 @@ PREP_SECONDS = 5
 
 
 def load_config() -> dict:
-    """Load the lead-time presets, falling back to defaults on any error."""
-    config = dict(DEFAULT_CONFIG)
+    """Read presets from this installation. Preserve extra fields on updates."""
     try:
-        with open(CONFIG_PATH) as f:
-            data = json.load(f)
-        for key in DEFAULT_CONFIG:
-            if isinstance(data.get(key), int):
-                config[key] = data[key]
-    except (FileNotFoundError, ValueError, OSError):
-        pass
-    return config
+        with CONFIG_PATH.open(encoding="utf-8") as stream:
+            data = json.load(stream)
+    except FileNotFoundError:
+        return dict(DEFAULT_CONFIG)
+    except (OSError, ValueError):
+        sys.exit("无法读取本地预设，请备份并检查 config.local.json。")
+    if not isinstance(data, dict) or any(
+        type(data[key]) is not int for key in DEFAULT_CONFIG if key in data
+    ):
+        sys.exit("本地预设格式错误，请检查 home 和 work 的整数毫秒值。")
+    return {**DEFAULT_CONFIG, **data}
 
 
 def save_config(config: dict) -> None:
-    with open(CONFIG_PATH, "w") as f:
-        json.dump(config, f)
+    stream = tempfile.NamedTemporaryFile(mode="w", dir=CONFIG_PATH.parent,
+                                         prefix=".auto-enter-", delete=False)
+    temp_path = Path(stream.name)
+    try:
+        with stream:
+            json.dump(config, stream)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temp_path, CONFIG_PATH)
+    finally:
+        temp_path.unlink(missing_ok=True)
 
 
 def handle_set(rest: list) -> None:
@@ -54,12 +67,12 @@ def handle_set(rest: list) -> None:
     try:
         value = int(rest[1])
     except ValueError:
-        print(f"Invalid milliseconds value: {rest[1]}")
+        print("Milliseconds must be an integer.")
         sys.exit(1)
     config = load_config()
     config[key] = value
     save_config(config)
-    print(f"✅ Set '{key}' lead time to {value} ms (saved to {CONFIG_PATH})")
+    print(f"Saved the {key} preset to config.local.json.")
 
 
 def compute_next_minute_target():

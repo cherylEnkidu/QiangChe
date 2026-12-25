@@ -5,7 +5,7 @@
     <key>CFBundleExecutable</key>
     <string>AutoEnterApp</string>
     <key>CFBundleIdentifier</key>
-    <string>com.cheryllin.AutoEnterApp</string>
+    <string>org.autoenter.assistant</string>
     <key>CFBundleName</key>
     <string>AutoEnterApp</string>
     <key>CFBundlePackageType</key>

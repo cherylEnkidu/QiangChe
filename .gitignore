@@ -11,3 +11,32 @@ __pycache__/
 
 # macOS specific
 .DS_Store
+
+# Local preferences, agent state and data
+config.local.json
+/config.json
+/secrets/
+*.pem
+*.key
+.auto_enter_config.json
+.auto-enter*
+.claude/
+.codex/
+.env.*
+!.env.example
+*.local.json
+*.log
+*.db
+*.db-*
+*.sqlite*
+logs/
+data/
+private/
+backups/
+.cache/
+.pytest_cache/
+
+# Generated macOS app and build products
+*.app/
+build/
+AutoEnterAppExecutable

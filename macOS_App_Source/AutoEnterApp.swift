@@ -14,6 +14,14 @@ struct AutoEnterApp: App {
 
 class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
+        if CommandLine.arguments.contains("--self-check") {
+            guard Bundle.main.url(forResource: "wechat-rtt", withExtension: "sh") != nil else {
+                print("Missing bundled RTT probe.")
+                exit(1)
+            }
+            print("Native app ready.")
+            exit(0)
+        }
         if CommandLine.arguments.contains("--test-return") {
             guard CGPreflightPostEventAccess() else {
                 print("测试停止：此应用缺少发送按键权限")
@@ -47,7 +55,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 }
 
 struct ContentView: View {
-    @State private var targetTimeStr: String = "18:00:00.000"
+    @State private var targetTimeStr: String = ""
     @State private var leadMsStr: String = "80"
     @State private var statusMsg: String = "空闲"
     @State private var isRunning = false
@@ -66,7 +74,7 @@ struct ContentView: View {
                     .textFieldStyle(RoundedBorderTextFieldStyle())
                     .frame(width: 150)
                 
-                Button("下一分钟 (测试)") {
+                Button("下一分钟") {
                     var components = Calendar.current.dateComponents([.year, .month, .day, .hour, .minute], from: Date())
                     components.minute = (components.minute ?? 0) + 1
                     components.second = 0
