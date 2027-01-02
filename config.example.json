@@ -1,4 +1,4 @@
 {
-  "home": 100,
-  "work": 100
+  "default": 80,
+  "dynamic": 0
 }

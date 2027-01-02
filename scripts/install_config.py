@@ -14,6 +14,7 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 LOCAL = ROOT / "config.local.json"
 SYSTEM_APPS = Path("/Applications")
+APP_NAMES = ("抢车助手", "AutoEnterApp")
 PRESETS = (".auto_enter_config.json", "config.local.json")
 
 
@@ -37,9 +38,11 @@ def discover(extra):
         if directory != ROOT or not (directory / ".git").exists():
             collect(directory / "auto_enter.py")
             collect(directory / "macOS_App_Source")
-        collect(directory / "AutoEnterApp.app")
+        for name in APP_NAMES:
+            collect(directory / (name + ".app"))
     for directory in (home / "Downloads", home / "Applications", SYSTEM_APPS):
-        collect(directory / "AutoEnterApp.app")
+        for name in APP_NAMES:
+            collect(directory / (name + ".app"))
     collect(home / "Downloads" / "auto_enter.py")
     return files
 
@@ -57,7 +60,7 @@ def active_processes():
     count = 0
     for pid, executable in executables.items():
         name = Path(executable).name
-        if name == "AutoEnterApp":
+        if name in APP_NAMES:
             count += 1
         elif re.fullmatch(r"python(?:w|3(?:\.\d+)*)?", name, re.I):
             command = commands.get(pid, "")
@@ -71,9 +74,18 @@ def read_presets(path):
         raise ValueError("Select a regular local preset file.")
     raw = path.read_bytes()
     data = json.loads(raw)
-    if not isinstance(data, dict) or any(type(data.get(k, 100)) is not int for k in ("home", "work")):
+    if not isinstance(data, dict) or any(type(data.get(k, 100)) is not int for k in ("default", "dynamic", "home", "work")):
         raise ValueError("Invalid presets. Check the private file locally.")
     return raw
+
+
+def single_default(raw):
+    data = json.loads(raw)
+    home = data.pop("home", None)
+    data.pop("work", None)
+    if home is not None:
+        data.setdefault("default", home)
+    return data
 
 
 def copy_verified(source, target):
@@ -134,7 +146,7 @@ def main():
         raise ValueError("Prior installation detected. Use --migrate to back up and reuse it.")
     if LOCAL.exists():
         current = read_presets(LOCAL)
-        if args.migrate and any(json.loads(read_presets(p)) != json.loads(current) for p in presets):
+        if args.migrate and any(single_default(read_presets(p)) != single_default(current) for p in presets):
             raise ValueError("Presets differ. Keep both and select the intended settings locally.")
         print("Existing checkout presets retained.")
         return
@@ -145,6 +157,7 @@ def main():
             if any(json.loads(read_presets(p)) != json.loads(raw) for p in presets[1:]):
                 raise ValueError("Multiple distinct legacy presets found. Select the intended settings locally.")
         backup(files)
+        raw = (json.dumps(single_default(raw)) + "\n").encode()
     initialize(raw)
     print("Private checkout presets ready.")
 

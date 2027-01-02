@@ -1,303 +1,221 @@
 #!/usr/bin/env python3
-"""
-Auto-Enter Assistant - Precise Scheduled Enter Key Simulator
+"""Schedule one Return to the WeChat instance selected at startup."""
 
-Features:
-1. Supports command line arguments
-2. Countdown display
-3. Time format error handling
-"""
-
-import time
-import datetime
 import argparse
+import datetime
 import json
 import os
-import sys
-import subprocess
-import statistics
-import tempfile
 from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+import time
 
-# Persistent config for the "home"/"work" lead-time presets.
 CONFIG_PATH = Path(__file__).resolve().with_name("config.local.json")
 DEFAULT_LEAD_MS = 80
-DEFAULT_CONFIG = {"home": 100, "work": 100}
-# Minimum seconds to leave for preparation when auto-targeting the next minute.
-PREP_SECONDS = 5
+WECHAT_ID = "com.tencent.xinWeChat"
+
+
+def milliseconds(text):
+    value = int(text)
+    if not -sys.maxsize - 1 <= value <= sys.maxsize:
+        raise ValueError("提前量超出整数范围。")
+    return value
 
 
 def load_config() -> dict:
-    """Read presets from this installation. Preserve extra fields on updates."""
     try:
         with CONFIG_PATH.open(encoding="utf-8") as stream:
             data = json.load(stream)
     except FileNotFoundError:
-        return dict(DEFAULT_CONFIG)
+        data = {}
     except (OSError, ValueError):
-        sys.exit("无法读取本地预设，请备份并检查 config.local.json。")
-    if not isinstance(data, dict) or any(
-        type(data[key]) is not int for key in DEFAULT_CONFIG if key in data
-    ):
-        sys.exit("本地预设格式错误，请检查 home 和 work 的整数毫秒值。")
-    return {**DEFAULT_CONFIG, **data}
+        sys.exit("无法读取本地配置，请检查 config.local.json。")
+    if not isinstance(data, dict):
+        sys.exit("请检查 config.local.json 的格式。")
+    # An explicit saved default takes priority after upgrading a legacy installation.
+    data.setdefault("default", data.pop("home", DEFAULT_LEAD_MS))
+    data.pop("work", None)
+    for key in ("default", "dynamic"):
+        if key not in data:
+            continue
+        if type(data[key]) is not int:
+            sys.exit(f"请检查 config.local.json 中的 {key} 整数毫秒值。")
+        try:
+            milliseconds(data[key])
+        except ValueError:
+            sys.exit("提前量超出整数范围。")
+    return data
 
 
-def save_config(config: dict) -> None:
-    stream = tempfile.NamedTemporaryFile(mode="w", dir=CONFIG_PATH.parent,
-                                         prefix=".auto-enter-", delete=False)
-    temp_path = Path(stream.name)
+def save_default(ms: int, *, dynamic=False) -> None:
+    config = load_config()
+    config["dynamic" if dynamic else "default"] = ms
+    stream = tempfile.NamedTemporaryFile(mode="w", dir=CONFIG_PATH.parent, delete=False,
+                                         prefix=".auto-enter-")
+    path = Path(stream.name)
     try:
         with stream:
             json.dump(config, stream)
             stream.write("\n")
             stream.flush()
             os.fsync(stream.fileno())
-        os.replace(temp_path, CONFIG_PATH)
+        os.replace(path, CONFIG_PATH)
     finally:
-        temp_path.unlink(missing_ok=True)
+        path.unlink(missing_ok=True)
 
 
-def handle_set(rest: list) -> None:
-    """Handle: auto_enter.py set <home|work> <milliseconds>"""
-    if len(rest) != 2 or rest[0] not in DEFAULT_CONFIG:
-        print("Usage: auto_enter.py set <home|work> <milliseconds>")
-        sys.exit(1)
-    key = rest[0]
-    try:
-        value = int(rest[1])
-    except ValueError:
-        print("Milliseconds must be an integer.")
-        sys.exit(1)
-    config = load_config()
-    config[key] = value
-    save_config(config)
-    print(f"Saved the {key} preset to config.local.json.")
+def parse_target(text: str, now=None) -> float:
+    """Explicit hours are today, with 00:00 denoting the next midnight."""
+    if not re.fullmatch(r"(?:[01]?[0-9]|2[0-3])(?::00)?", text):
+        raise ValueError("请输入 24 小时制整点，例如 16 或 16:00。")
+    now = now or datetime.datetime.now()
+    hour = int(text.split(":")[0])
+    target = now.replace(hour=hour, minute=0, second=0, microsecond=0, fold=0)
+    if hour == 0:
+        target += datetime.timedelta(days=1)
+    stamp = target.timestamp()
+    if datetime.datetime.fromtimestamp(stamp) != target:
+        raise ValueError("当天没有这个整点。")
+    if stamp <= now.timestamp():
+        raise ValueError("目标时间已过。")
+    return stamp
 
 
-def compute_next_minute_target():
-    """
-    Auto-target the upcoming minute boundary (HH:MM:00), leaving at least
-    PREP_SECONDS to prepare. If the next boundary is too close (<= PREP_SECONDS
-    away), skip to the following minute instead.
-    Returns (timestamp, display_string).
-    """
-    now = datetime.datetime.now()
-    target = now.replace(second=0, microsecond=0) + datetime.timedelta(minutes=1)
-    if (target - now).total_seconds() <= PREP_SECONDS:
-        target += datetime.timedelta(minutes=1)
-    return target.timestamp(), target.strftime("%H:%M:%S")
+def next_hour(now=None) -> float:
+    now = now or datetime.datetime.now()
+    return now.replace(minute=0, second=0, microsecond=0).timestamp() + 3600
 
-
-def parse_target(s: str) -> float:
-    """
-    Parse the target time, supports HH:MM:SS or HH:MM:SS.mmm
-    """
-    parts = s.split(":")
-    if len(parts) == 2:
-        h, m = parts
-        sec = "0"
-    elif len(parts) == 3:
-        h, m, sec = parts
-    else:
-        raise ValueError("Invalid time format, please use HH:MM:SS or HH:MM:SS.mmm")
-        
-    sec_parts = sec.split(".")
-    if len(sec_parts) == 1:
-        sec = sec_parts[0]
-        ms = "0"
-    else:
-        sec, ms = sec_parts[:2]
-        
-    t = datetime.time(int(h), int(m), int(sec), int(ms.ljust(3, "0")) * 1000)
-    return datetime.datetime.combine(datetime.date.today(), t).timestamp()
 
 def clock_text(timestamp):
     return datetime.datetime.fromtimestamp(timestamp).strftime("%H:%M:%S.%f")[:-3]
 
 
-def prepare_macos_return(target_wechat=False):
+def prepare_macos_return():
     import Quartz
-    from pyautogui import failSafeCheck
+    from AppKit import NSRunningApplication
 
+    apps = NSRunningApplication.runningApplicationsWithBundleIdentifier_(WECHAT_ID)
+    if len(apps) != 1:
+        sys.exit("请只打开一个 Mac 微信客户端，并选好会话。")
+    app = apps[0]
+    pid = app.processIdentifier()
+    if pid <= 0 or app.isTerminated():
+        sys.exit("微信已退出。")
     if not Quartz.CGPreflightPostEventAccess():
         sys.exit("请在 macOS 辅助功能中授权运行脚本的终端，再重新打开终端。")
-    post = Quartz.CGEventPost
-    destination = Quartz.kCGHIDEventTap
-    app = None
-    if target_wechat:
-        from AppKit import NSRunningApplication
-        apps = NSRunningApplication.runningApplicationsWithBundleIdentifier_("com.tencent.xinWeChat")
-        if len(apps) != 1:
-            sys.exit("请先打开一个 Mac 微信客户端，再启动定时。")
-        app = apps[0]
-        destination = app.processIdentifier()
-        post = Quartz.CGEventPostToPid
-    create = Quartz.CGEventCreateKeyboardEvent
-
-    def prepare_events():
-        failSafeCheck()
-        down = create(None, 36, True)
-        up = create(None, 36, False)
-        if down is None or up is None:
-            sys.exit("无法创建回车事件。")
-        return down, up
+    down = Quartz.CGEventCreateKeyboardEvent(None, 36, True)
+    up = Quartz.CGEventCreateKeyboardEvent(None, 36, False)
+    if down is None or up is None:
+        sys.exit("无法创建回车事件。")
+    for event in (down, up):
+        Quartz.CGEventSetFlags(event, 0)
+    post = Quartz.CGEventPostToPid
+    stamp = Quartz.CGEventSetTimestamp
 
     def press():
-        down, up = prepare_events()
-        if app is not None and app.isTerminated():
-            sys.exit("微信已退出，请重新启动定时。")
-        post(destination, down)
-        down_ts = time.time()
-        post(destination, up)
-        return down_ts, time.time()
+        if app.isTerminated():
+            sys.exit("微信已退出，未发送回车。")
+        stamp(down, time.monotonic_ns())
+        post(pid, down)
+        pressed = time.time()
+        stamp(up, time.monotonic_ns())
+        post(pid, up)
+        return pressed, time.time()
 
-    return press, prepare_events
+    return press
+
+
+def wechat_lead(target):
+    probe = Path(__file__).resolve().parent / "macOS_App_Source" / "wechat-rtt.sh"
+    print("将在触发前约 10 秒开始动态测速…", flush=True)
+    time.sleep(max(0, target - time.time() - 10))
+    count = max(1, min(10, int(target - time.time() + 0.25)))
+    try:
+        result = subprocess.check_output(["/bin/bash", str(probe), str(count)], timeout=count + 3)
+        lead = int(result)
+        if not 0 <= lead <= 15:
+            raise ValueError
+        return lead
+    except (OSError, subprocess.SubprocessError, ValueError):
+        sys.exit("动态测速失败，未发送回车。")
+
+
+def countdown(fire):
+    if fire <= time.time():
+        sys.exit("补偿后的触发时间已过。")
+    while True:
+        remaining = fire - time.time()
+        if remaining <= 0:
+            if remaining <= -0.25:
+                sys.exit("系统错过了触发时刻，已停止。")
+            return
+        if remaining > 0.2:
+            print(f"\r剩余 {remaining:.1f} 秒   ", end="", flush=True)
+            time.sleep(min(0.1, remaining - 0.2))
 
 
 def main():
-    # Subcommand to update saved lead-time presets, e.g. "set home 170".
-    if len(sys.argv) >= 2 and sys.argv[1] == "set":
-        handle_set(sys.argv[2:])
+    parser = argparse.ArgumentParser(description="在指定整点向微信投递一次回车。用 set 80 或 set dynamic 10 单独保存提前量。")
+    if sys.argv[1:2] == ["set"]:
+        dynamic = sys.argv[2:3] == ["dynamic"]
+        if len(sys.argv) != (4 if dynamic else 3):
+            parser.error("例如 python3 auto_enter.py set 80 或 set dynamic 10")
+        try:
+            save_default(milliseconds(sys.argv[-1]), dynamic=dynamic)
+        except (OSError, ValueError):
+            parser.error("保存失败，请检查整数毫秒值及目录权限。")
+        print("已保存动态测速提前量。" if dynamic else "已保存默认提前量。")
         return
-
-    parser = argparse.ArgumentParser(description="Auto-Enter at specific time")
-    parser.add_argument("-t", "--target", type=str, default=None,
-                        help="Target time (Format: 18:00:00 or 18:00:00.000)")
-    parser.add_argument("-n", "--next", action="store_true",
-                        help="Auto-target the next minute (HH:MM:00), leaving "
-                             f"at least {PREP_SECONDS}s to prepare")
-    parser.add_argument("-l", "--lead-ms", type=int, default=None,
-                        help="Lead milliseconds (Positive=Early, Negative=Late, Default: 80)")
-    parser.add_argument("--home", action="store_true",
-                        help="Use the saved 'home' lead time preset")
-    parser.add_argument("--work", action="store_true",
-                        help="Use the saved 'work' lead time preset")
-
-    parser.add_argument("--target-wechat", action="store_true",
-                        help="Deliver Return to the current chat in Mac WeChat")
-    parser.add_argument("--wechat-rtt", action="store_true",
-                        help="Estimate lead from live WeChat TCP connections on macOS")
-    parser.add_argument("--rtt-stat", choices=["min", "avg"],
-                        help="Choose the RTT used for compensation (default: min)")
-    parser.add_argument("--dry-run", action="store_true",
-                        help="Run the timer without sending a key")
-    parser.add_argument("--extra-lead-ms", type=int, metavar="MS",
-                        help="Add MS to a positive automatic WeChat lead for this run")
+    targets = parser.add_mutually_exclusive_group(required=True)
+    targets.add_argument("-t", "--target", help="今天的整点，例如 16 或 16:00，00 表示下一个午夜")
+    targets.add_argument("-n", "--next", action="store_true", help="下一个整点")
+    parser.add_argument("-l", "--lead-ms", type=milliseconds, help="修改并保存所选模式的提前量（毫秒）")
+    parser.add_argument("--dynamic", "--wechat-rtt", action="store_true", help="动态测速，在输入值上加测速补偿")
+    parser.add_argument("--dry-run", action="store_true", help="仅调试，不发按键、不更改默认值")
     args = parser.parse_args()
-    if args.target_wechat and sys.platform != "darwin":
-        parser.error("--target-wechat requires macOS")
-    if args.rtt_stat and not args.wechat_rtt:
-        parser.error("--rtt-stat requires --wechat-rtt")
-    if args.extra_lead_ms is not None and (not args.wechat_rtt or args.extra_lead_ms < 0):
-        parser.error("--extra-lead-ms requires --wechat-rtt and a nonnegative millisecond value")
-    if args.wechat_rtt and (args.home or args.work or args.lead_ms is not None):
-        parser.error("--wechat-rtt selects the lead time; use it without -l, --home or --work")
+    try:
+        target = next_hour() if args.next else parse_target(args.target)
+    except ValueError as exc:
+        parser.error(str(exc))
+    if not args.dry_run and sys.platform != "darwin":
+        parser.error("实发仅支持 Mac 微信。")
 
-    if not args.target and not args.next:
-        parser.error("one of -t/--target or -n/--next is required")
-    if args.home and args.work:
-        parser.error("--home and --work cannot be used together")
-
+    lead = args.lead_ms
+    if lead is None:
+        config = load_config()
+        lead = config.get("dynamic", 0) if args.dynamic else config["default"]
+    fire = target - lead / 1000
+    if fire <= time.time():
+        parser.error("补偿后的触发时间已过。")
+    try:
+        clock_text(fire)
+    except (OverflowError, ValueError, OSError):
+        parser.error("触发时间超出系统支持范围。")
+    if args.lead_ms is not None and not args.dry_run:
+        try:
+            save_default(lead, dynamic=args.dynamic)
+        except OSError:
+            parser.error("无法保存提前量，请检查目录权限。")
     if not args.dry_run:
         try:
-            if sys.platform == "darwin":
-                press, prepare_events = prepare_macos_return(args.target_wechat)
-            else:
-                import pyautogui
-                pyautogui.PAUSE = 0
+            press = prepare_macos_return()
         except ImportError as exc:
-            parser.exit(1, f"按键组件加载失败：{exc}\n")
-
-    if args.next:
-        base_ts, target_time = compute_next_minute_target()
-    else:
-        target_time = args.target
-        try:
-            base_ts = parse_target(target_time)
-        except ValueError as exc:
-            parser.error(str(exc))
-
-    # Resolve lead time: explicit -l wins, then --home/--work preset, then default.
-    if args.wechat_rtt:
-        prep_ms = 0
-        if not args.dry_run and sys.platform == "darwin":
-            durations = []
-            for _ in range(7):
-                start = time.perf_counter()
-                prepare_events()
-                durations.append((time.perf_counter() - start) * 1000)
-            prep_ms = statistics.median(durations)
-            print(f"本机按键准备耗时中位数 {prep_ms:.2f} ms（7 次模拟准备）")
-        probe = Path(__file__).resolve().parent / "macOS_App_Source" / "wechat-rtt.sh"
-        if base_ts <= time.time():
-            parser.error("目标时间已过")
-        print("请现在切换到目标输入框。将在目标前约 10 秒采样微信 RTT…", flush=True)
-        time.sleep(max(0, base_ts - time.time() - 10))
-        count = max(1, min(10, int(base_ts - time.time() + 0.25)))
-        try:
-            lead_ms = int(subprocess.check_output(["/bin/bash", str(probe), str(count), args.rtt_stat or "min"], timeout=count+3))
-        except (OSError, subprocess.SubprocessError, ValueError):
-            parser.exit(1, "无法测得微信 RTT，定时未启动。\n")
-        if lead_ms > 0:
-            lead_ms = min(15, lead_ms + int(prep_ms))
-            if args.extra_lead_ms:
-                print(f"自动提前 {lead_ms} ms，本次另加 {args.extra_lead_ms} ms")
-                lead_ms += args.extra_lead_ms
-        elif args.extra_lead_ms:
-            print("自动提前量为零，本次跳过额外提前量。")
-    elif args.lead_ms is not None:
-        lead_ms = args.lead_ms
-    elif args.home or args.work:
-        config = load_config()
-        lead_ms = config["home" if args.home else "work"]
-    else:
-        lead_ms = DEFAULT_LEAD_MS
-
-    fire_ts = base_ts - lead_ms / 1000.0
-    now = time.time()
-    if fire_ts < now:
-        print("Warning: Target time is in the past! If you meant tomorrow, please run this script tomorrow.")
-        return
-
-    print("="*40)
-    print(f"🎯 Target Time: {target_time}")
-    print(f"⏱️  Lead Time:   {lead_ms} ms")
-    print(f"计划投递回车: {clock_text(fire_ts)}")
-    print("="*40)
-    print("Please switch to the target window and leave your cursor in the input box...")
-
-    # Countdown display
-    warning_printed = False
-    while True:
-        remaining = fire_ts - time.time()
-        if remaining <= 0:
-            break
-            
-        if remaining > 2.0:
-            sys.stdout.write(f"\r⏳ Waiting, time remaining: {remaining:.1f} seconds...   ")
-            sys.stdout.flush()
-            time.sleep(0.1)
-        elif remaining > 0.2:
-            if not warning_printed:
-                sys.stdout.write("\r" + " "*60 + "\r")
-                sys.stdout.write("⚠️ Get ready to fire (Keep window focused, do not move mouse)...")
-                sys.stdout.flush()
-                warning_printed = True
-            time.sleep(remaining - 0.2)
-        else:
-            # Busy wait for the last 200ms for precision
-            pass
-
+            parser.error(f"按键组件加载失败：{exc}")
+    print("目标整点", datetime.datetime.fromtimestamp(target).strftime("%H:%M"))
+    if args.dynamic:
+        measured = wechat_lead(fire)
+        print(f"动态测速 · 基础提前量 {lead} ms，测速补偿 {measured} ms")
+        lead += measured
+        fire = target - lead / 1000
+    print(f"提前量 {lead} ms，计划触发 {clock_text(fire)}")
+    countdown(fire)
     if args.dry_run:
         print("\n模拟触发时间", clock_text(time.time()))
-    elif sys.platform == "darwin":
-        down_ts, up_ts = press()
-        print(f"\n本机投递回车按下 {clock_text(down_ts)}（距目标 {(base_ts-down_ts)*1000:.1f} ms）")
-        print(f"本机投递回车释放 {clock_text(up_ts)}（距目标 {(base_ts-up_ts)*1000:.1f} ms）")
     else:
-        pyautogui.press("enter")
-        print("\n按键调用完成", clock_text(time.time()))
+        down, up = press()
+        print(f"\n微信回车按下 {clock_text(down)}，释放 {clock_text(up)}")
 
 
 if __name__ == "__main__":

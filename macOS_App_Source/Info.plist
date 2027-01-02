@@ -3,15 +3,17 @@
 <plist version="1.0">
 <dict>
     <key>CFBundleExecutable</key>
-    <string>AutoEnterApp</string>
+    <string>抢车助手</string>
     <key>CFBundleIdentifier</key>
     <string>org.autoenter.assistant</string>
+    <key>CFBundleDisplayName</key>
+    <string>抢车助手</string>
     <key>CFBundleName</key>
-    <string>AutoEnterApp</string>
+    <string>抢车助手</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.0</string>
+    <string>1.3</string>
     <key>LSMinimumSystemVersion</key>
     <string>11.0</string>
     <key>NSHighResolutionCapable</key>

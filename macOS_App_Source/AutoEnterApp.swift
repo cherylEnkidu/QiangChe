@@ -3,12 +3,14 @@ import CoreGraphics
 import AppKit
 
 @main
-struct AutoEnterApp: App {
+struct QiangCheApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
     var body: some Scene {
-        WindowGroup {
+        WindowGroup("抢车助手") {
             ContentView()
         }
+        .windowStyle(HiddenTitleBarWindowStyle())
+        .commands { CommandGroup(replacing: .newItem) {} }
     }
 }
 
@@ -19,218 +21,267 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 print("Missing bundled RTT probe.")
                 exit(1)
             }
+            do {
+                let plan = Schedule(target: Date().addingTimeInterval(0.3), lead: 20)
+                var calls = 0
+                _ = try TimerJob().run(plan, probe: { _ in fatalError() }, progress: { _, _ in },
+                                       send: { calls += 1; return (Date(), Date()) })
+                guard calls == 1 else { exit(1) }
+            } catch { print(error.localizedDescription); exit(1) }
             print("Native app ready.")
             exit(0)
         }
-        if CommandLine.arguments.contains("--test-return") {
-            guard CGPreflightPostEventAccess() else {
-                print("测试停止：此应用缺少发送按键权限")
-                exit(2)
-            }
-            var receivedDown = false
-            NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp]) { event in
-                if event.keyCode == 36 {
-                    if event.type == .keyDown { receivedDown = true }
-                    if receivedDown && event.type == .keyUp {
-                        print("测试窗口收到 Return 按下和释放")
-                        exit(0)
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+}
+
+private let permissionHint = "请在「系统设置 → 隐私与安全性 → 辅助功能」中允许「抢车助手」，然后重新打开。"
+
+// Each timer owns a single pair of prepared events and its original WeChat process.
+private struct WeChatReturn {
+    let app: NSRunningApplication
+    let pid: pid_t
+    let down: CGEvent
+    let up: CGEvent
+
+    init() throws {
+        let apps = NSRunningApplication.runningApplications(withBundleIdentifier: "com.tencent.xinWeChat")
+        guard apps.count == 1, let client = apps.first, !client.isTerminated, client.processIdentifier > 0 else {
+            throw TimerError("请只打开一个 Mac 微信客户端，并选好会话。")
+        }
+        guard CGPreflightPostEventAccess() else {
+            let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true]
+            _ = AXIsProcessTrustedWithOptions(options as CFDictionary)
+            throw TimerError(permissionHint)
+        }
+        guard let down = CGEvent(keyboardEventSource: nil, virtualKey: 36, keyDown: true),
+              let up = CGEvent(keyboardEventSource: nil, virtualKey: 36, keyDown: false) else {
+            throw TimerError("无法创建回车事件。")
+        }
+        down.flags = []
+        up.flags = []
+        self.app = client
+        self.pid = client.processIdentifier
+        self.down = down
+        self.up = up
+    }
+
+    func send() throws -> (Date, Date) {
+        guard !app.isTerminated else { throw TimerError("微信已退出，未发送回车。") }
+        down.timestamp = DispatchTime.now().uptimeNanoseconds
+        down.postToPid(pid)
+        let pressed = Date()
+        up.timestamp = DispatchTime.now().uptimeNanoseconds
+        up.postToPid(pid)
+        return (pressed, Date())
+    }
+}
+
+final class Countdown: ObservableObject {
+    @Published private(set) var job: TimerJob?
+    @Published var message = ""
+    @Published var deadline = Date()
+    @Published var failed = false
+
+    func start(_ plan: Schedule) throws {
+        guard job == nil else { return }
+        let key = try WeChatReturn()
+        let task = TimerJob()
+        failed = false
+        deadline = plan.fireDate(leadMS: plan.lead)
+        message = plan.mode == .dynamic ? "触发前约 10 秒开始动态测速" : "正在准备定时…"
+        job = task
+        DispatchQueue.global(qos: .userInteractive).async {
+            let process = ProcessInfo.processInfo
+            let activity = process.beginActivity(options: [.userInitiated, .latencyCritical],
+                                                 reason: "抢车助手倒计时")
+            defer { process.endActivity(activity) }
+            let result = Result {
+                try task.run(plan, probe: task.measure, progress: { text, date in
+                    DispatchQueue.main.async {
+                        guard self.job === task else { return }
+                        self.message = text
+                        self.deadline = date
                     }
-                    return nil
+                }, send: key.send)
+            }
+            DispatchQueue.main.async {
+                guard self.job === task else { return }
+                self.job = nil
+                switch result {
+                case .success(let message): self.message = message
+                case .failure(let error): self.report(error)
                 }
-                return event
             }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
-                _ = postReturn(to: ProcessInfo.processInfo.processIdentifier)
-            }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 3) { exit(3) }
-            return
         }
-        // Request Accessibility Permissions if we don't have them
-        let options: NSDictionary = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String : true]
-        let accessEnabled = AXIsProcessTrustedWithOptions(options)
-        if !accessEnabled {
-            print("Accessibility Permissions not enabled. Prompting user...")
-        }
+    }
+
+    func report(_ error: Error) {
+        failed = true
+        message = error.localizedDescription
+    }
+
+    func cancel() {
+        guard let task = job, task.cancel() else { return }
+        job = nil
+        message = "已取消定时。"
     }
 }
 
 struct ContentView: View {
-    @State private var targetTimeStr: String = ""
-    @State private var leadMsStr: String = "80"
-    @State private var statusMsg: String = "空闲"
-    @State private var isRunning = false
+    @StateObject private var timer = Countdown()
+    @State private var hour = Calendar.current.component(.hour, from: Schedule.nextHour(after: Date()))
+    @State private var mode = LeadMode.fixed
+    @State private var leadText = ""
+    @State private var saveError: String?
+    @State private var now = Date()
+    private let store = LeadStore()
 
-    @State private var useWeChatRTT = false
+    private var running: Bool { timer.job != nil }
 
     var body: some View {
-        VStack(spacing: 20) {
-            Text("定时回车助手")
-                .font(.largeTitle)
-                .padding(.top, 10)
-
-            HStack {
-                Text("目标时间:")
-                TextField("HH:mm:ss.SSS", text: $targetTimeStr)
-                    .textFieldStyle(RoundedBorderTextFieldStyle())
-                    .frame(width: 150)
-                
-                Button("下一分钟") {
-                    var components = Calendar.current.dateComponents([.year, .month, .day, .hour, .minute], from: Date())
-                    components.minute = (components.minute ?? 0) + 1
-                    components.second = 0
-                    if let nextMin = Calendar.current.date(from: components) {
-                        let formatter = DateFormatter()
-                        formatter.dateFormat = "HH:mm:ss.000"
-                        targetTimeStr = formatter.string(from: nextMin)
-                    }
+        VStack(alignment: .leading, spacing: 18) {
+            HStack(spacing: 12) {
+                Image(systemName: "return")
+                    .font(.system(size: 21, weight: .semibold))
+                    .frame(width: 42, height: 42)
+                    .foregroundColor(.white)
+                    .background(Color.accentColor)
+                    .cornerRadius(12)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("抢车助手").font(.system(size: 21, weight: .semibold))
+                    Text("请先选好微信会话，定时期间保持微信打开。").font(.callout).foregroundColor(.secondary)
                 }
-                .disabled(isRunning)
+                Spacer()
             }
-
-            HStack {
-                Text("提前量 (毫秒):")
-                TextField("80", text: $leadMsStr)
-                    .textFieldStyle(RoundedBorderTextFieldStyle())
-                    .frame(width: 80)
-                    .disabled(useWeChatRTT || isRunning)
-            }
-
-            Toggle("微信 RTT 自动补偿", isOn: $useWeChatRTT)
-                .disabled(isRunning)
-            Button(action: {
-                startTimer()
-            }) {
-                Text(isRunning ? "运行中..." : "开始定时")
-                    .padding(.horizontal, 20)
-                    .padding(.vertical, 5)
-            }
-            .disabled(isRunning)
-
-            Text(statusMsg)
-                .foregroundColor(isRunning ? .orange : .primary)
-                .multilineTextAlignment(.center)
-                .padding(.horizontal, 20)
-        }
-        .padding(30)
-        .frame(width: 480, height: 350)
-    }
-
-    func startTimer() {
-        guard CGPreflightPostEventAccess() else {
-            statusMsg = "没有发送按键权限。请在系统设置 → 隐私与安全性 → 辅助功能中启用此应用，再重新打开。"
-            return
-        }
-        let manualLead = Int(leadMsStr)
-        guard useWeChatRTT || manualLead != nil else {
-            statusMsg = "无效的提前量"
-            return
-        }
-
-        let formatter = DateFormatter()
-        formatter.dateFormat = "yyyy-MM-dd"
-        let todayStr = formatter.string(from: Date())
-        
-        formatter.dateFormat = "yyyy-MM-dd HH:mm:ss.SSS"
-        guard let targetDate = formatter.date(from: "\(todayStr) \(targetTimeStr)") else {
-            statusMsg = "目标时间格式无效 (需要 HH:mm:ss.SSS)"
-            return
-        }
-
-        let targetTimestamp = targetDate.timeIntervalSince1970
-        guard targetDate > Date() else {
-            statusMsg = "目标时间已过，请重新设置。"
-            return
-        }
-        let automatic = useWeChatRTT
-        isRunning = true
-        statusMsg = automatic ? "请点击目标输入框。将在目标前约 10 秒采样微信 RTT…" : "正在启动定时…"
-
-        DispatchQueue.global(qos: .userInteractive).async {
-            let leadMs: Int
-            if automatic {
-                Thread.sleep(until: targetDate.addingTimeInterval(-10))
-                let count = max(1, min(10, Int(targetDate.timeIntervalSinceNow + 0.25)))
-                DispatchQueue.main.async { self.statusMsg = "正在采样微信 RTT（最多 \(count) 次）…" }
-                guard let measured = Self.weChatLead(count: count) else {
-                    DispatchQueue.main.async {
-                        self.isRunning = false
-                        self.statusMsg = "无法读取微信 RTT，请确认微信已联网后重试。"
-                    }
-                    return
-                }
-                leadMs = measured
-            } else {
-                leadMs = manualLead ?? 80
-            }
-            let fireTs = targetTimestamp - Double(leadMs) / 1000
-            guard fireTs > Date().timeIntervalSince1970 else {
-                DispatchQueue.main.async {
-                    self.isRunning = false
-                    self.statusMsg = "补偿后的触发时间已过，请重新设置。"
-                }
-                return
-            }
-            var warningPrinted = false
-            while true {
-                let now = Date().timeIntervalSince1970
-                let remaining = fireTs - now
-                if remaining <= 0 {
-                    break
-                }
-                
-                if remaining > 2.0 {
-                    DispatchQueue.main.async {
-                        self.statusMsg = String(format: "⏳ 等待中... 剩余 %.1f 秒（提前 %d ms）", remaining, leadMs)
-                    }
-                    Thread.sleep(forTimeInterval: 0.1)
-                } else if remaining > 0.2 {
-                    if !warningPrinted {
-                        DispatchQueue.main.async {
-                            self.statusMsg = "⚠️ 准备触发！\n(请保持窗口聚焦，不要移动鼠标)"
+            VStack(spacing: 14) {
+                row("目标时间") {
+                    Picker("目标时间", selection: $hour) {
+                        ForEach(0..<24, id: \.self) { h in
+                            Text(Schedule.hourLabel(h)).tag(h)
                         }
-                        warningPrinted = true
                     }
-                    Thread.sleep(forTimeInterval: remaining - 0.2)
+                    .labelsHidden()
+                    .frame(width: 116)
+                    Text(hour == 0 ? "明天" : "今天").foregroundColor(.secondary)
+                }
+                Divider()
+                row("模式") {
+                    Picker("模式", selection: Binding(get: { mode }, set: selectMode)) {
+                        Text("默认").tag(LeadMode.fixed)
+                        Text("动态测速").tag(LeadMode.dynamic)
+                    }.labelsHidden().pickerStyle(SegmentedPickerStyle())
+                }
+                row("提前量") {
+                    TextField("毫秒", text: Binding(get: { leadText }, set: editLead))
+                        .textFieldStyle(RoundedBorderTextFieldStyle()).frame(width: 80)
+                        .accessibilityLabel(mode == .dynamic ? "动态测速提前量" : "默认提前量")
+                    Text("毫秒")
+                    Text("自动保存").font(.callout).foregroundColor(.secondary)
+                }.frame(minHeight: 26)
+            }
+            .padding(18)
+            .background(Color(NSColor.controlBackgroundColor))
+            .cornerRadius(14)
+            .disabled(running)
+            HStack {
+                if running {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(String(format: "剩余 %.1f 秒", max(0, timer.deadline.timeIntervalSince(now))))
+                            .font(.system(size: 18, weight: .semibold, design: .monospaced))
+                            .foregroundColor(.accentColor)
+                            .onReceive(Timer.publish(every: 0.1, on: .main, in: .common).autoconnect()) { now = $0 }
+                        Text(timer.message).font(.callout)
+                    }
+                    Spacer()
+                    Button("取消定时") { timer.cancel() }.keyboardShortcut(.cancelAction)
                 } else {
-                    // Busy wait for the last 200ms
+                    Text(status)
+                        .foregroundColor(timer.failed || saveError != nil ? .red : .secondary)
+                        .font(.callout)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer()
+                    Button(action: start) {
+                        Text("开始定时").fontWeight(.medium).padding(.horizontal, 6).padding(.vertical, 3)
+                    }
+                    .buttonStyle(StartStyle())
                 }
             }
-
-            let front = NSWorkspace.shared.frontmostApplication
-            let posted = front.map { postReturn(to: $0.processIdentifier) } ?? false
-            let fired = Date()
-            DispatchQueue.main.async {
-                self.isRunning = false
-                let formatter = DateFormatter()
-                formatter.dateFormat = "HH:mm:ss.SSS"
-                self.statusMsg = posted
-                    ? "已于 \(formatter.string(from: fired)) 向「\(front?.localizedName ?? "前台应用")」投递回车（提前 \(leadMs) ms）。"
-                    : "未投递回车，请检查辅助功能权限和前台窗口。"
-            }
+            .frame(minHeight: 48)
+        }
+        .padding(24)
+        .frame(width: 420)
+        .fixedSize(horizontal: false, vertical: true)
+        .onAppear { reload() }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            if !running && saveError == nil { reload() }
+        }
+        .onDisappear { timer.cancel() }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
+            timer.cancel()
         }
     }
 
-    private static func weChatLead(count: Int) -> Int? {
-        guard let script = Bundle.main.url(forResource: "wechat-rtt", withExtension: "sh") else { return nil }
-        let process = Process()
-        let output = Pipe()
-        process.executableURL = URL(fileURLWithPath: "/bin/bash")
-        process.arguments = [script.path, String(count)]
-        process.standardOutput = output
-        do { try process.run() } catch { return nil }
-        process.waitUntilExit()
-        guard process.terminationStatus == 0 else { return nil }
-        let data = output.fileHandleForReading.readDataToEndOfFile()
-        return String(data: data, encoding: .utf8).flatMap { Int($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+    private func row<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
+        HStack(spacing: 10) {
+            Text(title).frame(width: 66, alignment: .leading)
+            content()
+        }.frame(maxWidth: .infinity, alignment: .leading)
     }
 
+    private var status: String {
+        if let error = saveError { return error }
+        if !timer.message.isEmpty { return timer.message }
+        return mode == .dynamic ? "实际提前量 = 输入值 + 测速补偿" : "正数提前，负数延后，0 准点。"
+    }
+
+    private func selectMode(_ selected: LeadMode) {
+        mode = selected
+        timer.message = ""
+        timer.failed = false
+        reload()
+    }
+
+    private func reload() {
+        do {
+            leadText = String(try store.load(mode))
+            saveError = nil
+        } catch { saveError = error.localizedDescription }
+    }
+
+    private func editLead(_ text: String) {
+        leadText = text
+        timer.message = ""
+        timer.failed = false
+        guard let ms = Int(text.trimmingCharacters(in: .whitespaces)) else {
+            saveError = "请输入整数毫秒。"
+            return
+        }
+        do {
+            try store.save(ms, for: mode)
+            saveError = nil
+        } catch { saveError = error.localizedDescription }
+    }
+
+    private func start() {
+        do {
+            now = Date()
+            let target = try Schedule.target(hour: hour, now: now)
+            if let error = saveError { throw TimerError(error) }
+            let lead = try store.load(mode)
+            leadText = String(lead)
+            try timer.start(Schedule(target: target, lead: lead, mode: mode))
+        } catch { timer.report(error) }
+    }
 }
 
-private func postReturn(to pid: pid_t) -> Bool {
-    guard CGPreflightPostEventAccess(),
-          let down = CGEvent(keyboardEventSource: nil, virtualKey: 36, keyDown: true),
-          let up = CGEvent(keyboardEventSource: nil, virtualKey: 36, keyDown: false) else { return false }
-    down.postToPid(pid)
-    up.postToPid(pid)
-    return true
+private struct StartStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .padding(.horizontal, 8).padding(.vertical, 5)
+            .foregroundColor(.white)
+            .background(Color.accentColor.opacity(configuration.isPressed ? 0.7 : 1))
+            .cornerRadius(9)
+    }
 }
